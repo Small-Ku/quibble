@@ -3127,7 +3127,16 @@ static EFI_STATUS init_bgcontext(EFI_BOOT_SERVICES* bs, LIST_ENTRY* mappings, vo
         block1 = &bgc1->block1;
         block2 = &bgc1->block2;
         bg_edid = NULL;
-    } else if (version == _WIN32_WINNT_WINBLUE || build < WIN10_BUILD_1703) { // 8.1, 1507, 1511, 1607
+#ifdef __x86_64__
+    } else if (build == WIN10_BUILD_1607) {
+        // 14393.0 expects the V3 layout but still checks version 2.
+        auto* bgc3 = static_cast<BOOT_GRAPHICS_CONTEXT_V3*>(bgc);
+        bg_version = 2;
+        block1 = &bgc3->block1;
+        block2 = &bgc3->block2;
+        bg_edid = bgc3->edid;
+#endif
+    } else if (version == _WIN32_WINNT_WINBLUE || build < WIN10_BUILD_1703) { // 8.1, 1507, 1511, other legacy builds
         BOOT_GRAPHICS_CONTEXT_V2* bgc2 = (BOOT_GRAPHICS_CONTEXT_V2*)bgc;
 
         bg_version = 2;
