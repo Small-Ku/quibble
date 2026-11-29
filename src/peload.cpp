@@ -299,6 +299,59 @@ static UINT16 EFIAPI get_dll_characteristics(EFI_PE_IMAGE* This) {
         return nt_header->OptionalHeader32.DllCharacteristics;
 }
 
+// Some Windows images have base relocations for IAT entries initially
+// pointing to local fallback stubs. Once resolved to an external image,
+// these entries must not receive the importing image's relocation delta.
+static EFI_STATUS finalize_import_relocations64(pe_image* img, uint64_t* first,
+                                                  uint64_t* end) {
+    auto data = reinterpret_cast<uint8_t*>(img->pub.Data);
+    auto first_rva = reinterpret_cast<uint8_t*>(first) - data;
+    auto end_rva = reinterpret_cast<uint8_t*>(end) - data;
+    if (first_rva < 0 || end_rva < first_rva || (uint64_t)end_rva > img->size)
+        return EFI_INVALID_PARAMETER;
+
+    auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(data);
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(data + dos->e_lfanew);
+    auto& opt = nt->OptionalHeader64;
+    if (opt.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_BASERELOC)
+        return EFI_SUCCESS;
+    const auto& dir = opt.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+    if (!dir.VirtualAddress || !dir.Size)
+        return EFI_SUCCESS;
+    if (dir.VirtualAddress > img->size || dir.Size > img->size - dir.VirtualAddress)
+        return EFI_INVALID_PARAMETER;
+
+    auto pos = data + dir.VirtualAddress;
+    auto remaining = dir.Size;
+    while (remaining) {
+        if (remaining < sizeof(IMAGE_BASE_RELOCATION))
+            return EFI_INVALID_PARAMETER;
+        auto block = reinterpret_cast<IMAGE_BASE_RELOCATION*>(pos);
+        auto size = block->SizeOfBlock;
+        if (size < sizeof(*block) || size > remaining || (size & 1))
+            return EFI_INVALID_PARAMETER;
+        auto entries = reinterpret_cast<uint16_t*>(pos + sizeof(*block));
+        auto count = (size - sizeof(*block)) / sizeof(uint16_t);
+        for (unsigned i = 0; i < count; ++i) {
+            if ((entries[i] >> 12) != IMAGE_REL_BASED_DIR64)
+                continue;
+            uint64_t rva = (uint64_t)block->VirtualAddress + (entries[i] & 0xfff);
+            if (rva < (uint64_t)first_rva || rva >= (uint64_t)end_rva ||
+                (rva - (uint64_t)first_rva) % sizeof(uint64_t))
+                continue;
+            uint64_t target;
+            memcpy(&target, data + rva, sizeof(target));
+            auto base = (uint64_t)(uintptr_t)img->va;
+            if (target >= base && target - base < img->size)
+                continue;
+            entries[i] &= 0xfff; // IMAGE_REL_BASED_ABSOLUTE (no-op)
+        }
+        pos += size;
+        remaining -= size;
+    }
+    return EFI_SUCCESS;
+}
+
 static EFI_STATUS resolve_imports2_64(pe_image* img, pe_image* img2, IMAGE_EXPORT_DIRECTORY* export_dir,
                                    uint64_t* orig_thunk_table, uint64_t* thunk_table,
                                    EFI_PE_IMAGE_RESOLVE_FORWARD ResolveForward) {
@@ -310,6 +363,8 @@ static EFI_STATUS resolve_imports2_64(pe_image* img, pe_image* img2, IMAGE_EXPOR
     uint32_t* function_table = (uint32_t*)((uint8_t*)img2->pub.Data + export_dir->AddressOfFunctions);
 
     // FIXME - use hints?
+
+    auto first_thunk = thunk_table;
 
     // loop through import names
 
@@ -371,7 +426,7 @@ static EFI_STATUS resolve_imports2_64(pe_image* img, pe_image* img2, IMAGE_EXPOR
         thunk_table++;
     }
 
-    return EFI_SUCCESS;
+    return finalize_import_relocations64(img, first_thunk, thunk_table);
 }
 
 static EFI_STATUS resolve_imports2_32(pe_image* img, pe_image* img2, IMAGE_EXPORT_DIRECTORY* export_dir,
