@@ -4621,7 +4621,7 @@ static EFI_STATUS create_file_device_path(EFI_BOOT_SERVICES* bs, EFI_DEVICE_PATH
     return EFI_SUCCESS;
 }
 
-EFI_STATUS open_parent_dir(EFI_FILE_IO_INTERFACE* fs, EFI_DEVICE_PATH* dp, EFI_FILE_HANDLE* dir) {
+static EFI_STATUS open_parent_dir_with_name(EFI_FILE_IO_INTERFACE* fs, EFI_DEVICE_PATH* dp, EFI_FILE_HANDLE* dir, wchar_t** parent_name) {
     EFI_STATUS Status;
     unsigned int len;
     wchar_t* path;
@@ -4726,10 +4726,17 @@ EFI_STATUS open_parent_dir(EFI_FILE_IO_INTERFACE* fs, EFI_DEVICE_PATH* dp, EFI_F
 
     Status = root->Open(root, dir, (CHAR16*)name, EFI_FILE_MODE_READ, 0);
 
-    systable->BootServices->FreePool(name);
+    if (!EFI_ERROR(Status) && parent_name)
+        *parent_name = name;
+    else
+        systable->BootServices->FreePool(name);
     root->Close(root);
 
     return Status;
+}
+
+EFI_STATUS open_parent_dir(EFI_FILE_IO_INTERFACE* fs, EFI_DEVICE_PATH* dp, EFI_FILE_HANDLE* dir) {
+    return open_parent_dir_with_name(fs, dp, dir, nullptr);
 }
 
 static EFI_STATUS load_efi_drivers(EFI_BOOT_SERVICES* bs, EFI_HANDLE image_handle) {
@@ -4742,6 +4749,7 @@ static EFI_STATUS load_efi_drivers(EFI_BOOT_SERVICES* bs, EFI_HANDLE image_handl
     EFI_FILE_HANDLE dir, drivers;
     EFI_DEVICE_PATH* device_path;
     bool drivers_loaded = false;
+    wchar_t* parent_name = nullptr;
     char buf[1024];
 
     static const wchar_t drivers_dir[] = L"drivers";
@@ -4763,7 +4771,7 @@ static EFI_STATUS load_efi_drivers(EFI_BOOT_SERVICES* bs, EFI_HANDLE image_handl
         goto end2;
     }
 
-    Status = open_parent_dir(fs, image->FilePath, &dir);
+    Status = open_parent_dir_with_name(fs, image->FilePath, &dir, &parent_name);
     if (EFI_ERROR(Status)) {
         print_error("open_parent_dir", Status);
         goto end;
@@ -4828,30 +4836,35 @@ static EFI_STATUS load_efi_drivers(EFI_BOOT_SERVICES* bs, EFI_HANDLE image_handl
             print_string(s);
         }
 
-        memcpy(path, ((FILEPATH_DEVICE_PATH*)image->FilePath)->PathName, *(uint16_t*)image->FilePath->Length);
-        path[*(uint16_t*)image->FilePath->Length / sizeof(wchar_t)] = 0;
-
-        for (int i = *(uint16_t*)image->FilePath->Length / sizeof(wchar_t); i >= 0; i--) {
-            if (path[i] == '\\') {
-                path[i+1] = 0;
-                break;
-            }
+        // LoadedImage.FilePath may contain multiple file path nodes (e.g. GRUB).
+        // Use the same parent directory that was opened to enumerate the drivers.
+        const size_t parent_len = wcslen(parent_name);
+        const bool separator = parent_len && parent_name[parent_len - 1] != L'\\';
+        const size_t prefix_len = parent_len + separator + wcslen(drivers_dir) + 1;
+        if (prefix_len + len >= sizeof(path) / sizeof(path[0])) {
+            print_string("FAILED (driver path too long)\n");
+            continue;
         }
 
-        wcsncat(path, drivers_dir, sizeof(path) / sizeof(wchar_t));
-        wcsncat(path, L"\\", sizeof(path) / sizeof(wchar_t));
-        wcsncat(path, fn, sizeof(path) / sizeof(wchar_t));
+        memcpy(path, parent_name, parent_len * sizeof(wchar_t));
+        size_t pos = parent_len;
+        if (separator)
+            path[pos++] = L'\\';
+        memcpy(path + pos, drivers_dir, wcslen(drivers_dir) * sizeof(wchar_t));
+        pos += wcslen(drivers_dir);
+        path[pos++] = L'\\';
+        memcpy(path + pos, fn, (len + 1) * sizeof(wchar_t));
 
         Status = create_file_device_path(bs, device_path, path, &dp);
         if (EFI_ERROR(Status)) {
             print_string("FAILED\n");
-            bs->FreePool(dp);
             continue;
         }
 
         Status = bs->LoadImage(false, image_handle, dp, NULL, 0, &h);
         if (EFI_ERROR(Status)) {
             print_string("FAILED\n");
+            print_error("LoadImage", Status);
             bs->FreePool(dp);
             continue;
         }
@@ -4890,6 +4903,8 @@ static EFI_STATUS load_efi_drivers(EFI_BOOT_SERVICES* bs, EFI_HANDLE image_handl
     Status = EFI_SUCCESS;
 
 end:
+    if (parent_name)
+        bs->FreePool(parent_name);
     bs->CloseProtocol(image->DeviceHandle, &guid2, image_handle, NULL);
 
 end2:
